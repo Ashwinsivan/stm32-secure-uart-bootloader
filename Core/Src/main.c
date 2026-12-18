@@ -8,6 +8,7 @@
 #include "security.h"
 #include "image.h"
 #include "bootloader_config.h"
+#include "crc32.h"
 
 #include <stdint.h>
 
@@ -26,6 +27,9 @@
 static uint8_t Program_ApplicationData(uint8_t *payload, uint16_t length);
 static uint8_t Application_IsValid(void);
 static void Jump_To_Application(void);
+__attribute__((naked, noreturn)) static void Jump_To_Address(
+    uint32_t stack_pointer __attribute__((unused)),
+    uint32_t reset_handler __attribute__((unused)));
 static uint8_t Process_Write_Data_V2(uint8_t *payload, uint16_t length);
 static void Send_App_Info(uint8_t command);
 static void Send_Auth_Challenge(uint8_t command);
@@ -69,30 +73,6 @@ void Timebase_Init(void)
     SysTick_Config(SystemCoreClock / 1000U);
 }
 
-
-/*----------------------------------------------------------
- * CRC32
- *----------------------------------------------------------*/
-
-uint32_t CRC32_Calculate(uint8_t *data, uint32_t length)
-{
-    uint32_t crc = 0xFFFFFFFFU;
-
-    for (uint32_t i = 0U; i < length; i++)
-    {
-        crc ^= data[i];
-
-        for (uint8_t bit = 0U; bit < 8U; bit++)
-        {
-            if (crc & 1U)
-                crc = (crc >> 1U) ^ 0xEDB88320U;
-            else
-                crc >>= 1U;
-        }
-    }
-
-    return crc ^ 0xFFFFFFFFU;
-}
 
 
 /*----------------------------------------------------------
@@ -174,10 +154,6 @@ static void Jump_To_Application(void)
     uint32_t application_reset_handler =
         *(volatile uint32_t *)(APPLICATION_START_ADDRESS + 4U);
 
-    typedef void (*ApplicationEntry)(void);
-    ApplicationEntry application_entry =
-        (ApplicationEntry)application_reset_handler;
-
     __disable_irq();
 
     Auth_Wipe();
@@ -197,17 +173,20 @@ static void Jump_To_Application(void)
     }
 
     SCB->VTOR = APPLICATION_START_ADDRESS;
-    __set_MSP(application_stack_pointer);
+    Jump_To_Address(application_stack_pointer, application_reset_handler);
+}
 
-    /* The bootloader disabled IRQs before the handoff.  Re-enable them so
-     * the application SysTick and other interrupts can run normally. */
-    __enable_irq();
-
-    application_entry();
-
-    while (1)
-    {
-    }
+__attribute__((naked, noreturn)) static void Jump_To_Address(
+    uint32_t stack_pointer __attribute__((unused)),
+    uint32_t reset_handler __attribute__((unused)))
+{
+    __asm volatile (
+        "msr msp, r0       \n"
+        "dsb               \n"
+        "isb               \n"
+        "cpsie i           \n"
+        "bx r1             \n"
+    );
 }
 
 
@@ -670,7 +649,9 @@ void Bootloader_Receive(void)
                 continue;
             }
 
-            Process_Text_Command(start_byte);
+            if ((start_byte >= 0x20U) &&
+                (start_byte <= 0x7EU))
+                Process_Text_Command(start_byte);
 
             continue;
         }
@@ -862,7 +843,7 @@ void Bootloader_Receive(void)
                 response[0] = NACK_FLASH;
             else
             {
-                Auth_Wipe();
+                Auth_EndSession();
                 response[0] = ACK;
             }
             Send_Packet(command | 0x80U, response, 1U);
@@ -1009,7 +990,11 @@ static uint8_t Process_Write_Data_V2(uint8_t *payload, uint16_t length)
     if (sequence != Metadata_NextSequence() ||
         address != (APPLICATION_START_ADDRESS + Metadata_WrittenBytes()) ||
         data_length > 26U ||
-        data_length > (APPLICATION_END_EXCLUSIVE - address))
+        data_length > (APPLICATION_END_EXCLUSIVE - address) ||
+        Metadata_WrittenBytes() > Metadata_ImageSize() ||
+        data_length > (Metadata_ImageSize() - Metadata_WrittenBytes()) ||
+        (((data_length & 1U) != 0U) &&
+         (data_length != (Metadata_ImageSize() - Metadata_WrittenBytes()))))
         return NACK_LENGTH;
 
     /* Reuse the legacy flash writer, removing the V2 sequence field first. */

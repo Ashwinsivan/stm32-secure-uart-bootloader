@@ -1,5 +1,6 @@
 #include "auth.h"
 #include "auth_key_local.h"
+#include "secure_mem.h"
 #include "hw_id.h"
 #include "security.h"
 #include "sha256.h"
@@ -18,14 +19,6 @@ static uint32_t challenge_valid;
 static uint32_t request_counter;
 static uint32_t session_timestamp;
 static uint32_t keys_valid;
-
-static void SecureZero(void *address, uint32_t length)
-{
-    volatile uint8_t *bytes = (volatile uint8_t *)address;
-
-    while (length-- != 0U)
-        *bytes++ = 0U;
-}
 
 static int KeyIsTemplate(void)
 {
@@ -197,4 +190,12 @@ void Auth_Wipe(void)
     request_counter = 0U;
     session_timestamp = 0U;
     keys_valid = 0U;
+}
+
+void Auth_EndSession(void)
+{
+    authenticated = 0U;
+    challenge_valid = 0U;
+    SecureZero(challenge, sizeof(challenge));
+    session_timestamp = 0U;
 }

@@ -1,6 +1,7 @@
 #include "security.h"
 #include "flash.h"
 #include "memory_map.h"
+#include "crc32.h"
 
 #include <stddef.h>
 
@@ -19,26 +20,10 @@ static uint32_t boot_counter;
 static uint32_t version_floor;
 static uint32_t last_non_blank_slot;
 
-static uint32_t CRC32_Local(const uint8_t *data, uint32_t length)
-{
-    uint32_t crc = 0xFFFFFFFFU;
-
-    for (uint32_t i = 0U; i < length; i++)
-    {
-        crc ^= data[i];
-
-        for (uint8_t bit = 0U; bit < 8U; bit++)
-            crc = (crc & 1U) ?
-                  ((crc >> 1U) ^ 0xEDB88320U) : (crc >> 1U);
-    }
-
-    return crc ^ 0xFFFFFFFFU;
-}
-
 static uint32_t RecordCRC(const SecurityRecord *record)
 {
-    return CRC32_Local((const uint8_t *)record,
-                       (uint32_t)offsetof(SecurityRecord, record_crc32));
+    return CRC32_Calculate((const uint8_t *)record,
+                           (uint32_t)offsetof(SecurityRecord, record_crc32));
 }
 
 static int RecordValid(const SecurityRecord *record)
@@ -162,7 +147,7 @@ void Security_Init(void)
             last_non_blank_slot = 0xFFFFFFFFU;
             (void)AppendCurrentState();
         }
-        else if (!found)
+        else if (!found && FLASH_EraseSecurityPage() == 0)
         {
             last_non_blank_slot = 0xFFFFFFFFU;
         }

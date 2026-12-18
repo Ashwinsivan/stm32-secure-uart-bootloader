@@ -1,13 +1,6 @@
 #include "sha256.h"
+#include "secure_mem.h"
 #include <string.h>
-
-static void SecureZero(void *address, uint32_t length)
-{
-    volatile uint8_t *bytes = (volatile uint8_t *)address;
-
-    while (length-- != 0U)
-        *bytes++ = 0U;
-}
 
 static const uint32_t k[64] = {
     0x428A2F98U,0x71374491U,0xB5C0FBCFU,0xE9B5DBA5U,0x3956C25BU,0x59F111F1U,0x923F82A4U,0xAB1C5ED5U,

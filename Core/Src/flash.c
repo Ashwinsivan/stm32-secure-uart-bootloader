@@ -201,25 +201,28 @@ int FLASH_ProgramHalfWord(uint32_t address, uint16_t data)
  * VERIFY ERASED PAGE
  *----------------------------------------------------------*/
 
-int FLASH_VerifyErasedPage(uint32_t page_address)
+static int FLASH_VerifyErasedRange(uint32_t start_address, uint32_t length)
 {
-    uint32_t offset;
-    uint16_t value;
-
-    if (!FLASH_IsValidPage(page_address))
+    if (length == 0U ||
+        start_address < FLASH_BASE_ADDRESS ||
+        start_address > (FLASH_END_EXCLUSIVE - length) ||
+        (start_address & 1U) != 0U || (length & 1U) != 0U)
         return -1;
 
-    for (offset = 0U;
-         offset < FLASH_PAGE_SIZE;
-         offset += 2U)
+    for (uint32_t offset = 0U; offset < length; offset += 2U)
     {
-        value = *(__IO uint16_t *)(page_address + offset);
-
-        if (value != 0xFFFFU)
+        if (*(__IO uint16_t *)(start_address + offset) != 0xFFFFU)
             return -2;
     }
 
     return 0;
+}
+
+int FLASH_VerifyErasedPage(uint32_t page_address)
+{
+    if (!FLASH_IsValidPage(page_address))
+        return -1;
+    return FLASH_VerifyErasedRange(page_address, FLASH_PAGE_SIZE);
 }
 
 
@@ -262,7 +265,10 @@ int FLASH_EraseMetadataPage(void)
     if (FLASH->CR & FLASH_CR_LOCK)
         return -1;
     if (FLASH_WaitForOperationComplete() != 0)
+    {
+        FLASH_Lock();
         return -2;
+    }
     FLASH_ClearStatusFlags();
     FLASH->CR |= FLASH_CR_PER;
     FLASH->AR = METADATA_PAGE_ADDRESS;
@@ -275,8 +281,11 @@ int FLASH_EraseMetadataPage(void)
         return -3;
     }
     FLASH_Lock();
-    /* Metadata record programming performs the subsequent 1-to-0 checks. */
-    return 0;
+    if (result != 0)
+        return -3;
+    return FLASH_VerifyErasedRange(METADATA_PAGE_ADDRESS,
+                                   METADATA_PAGE_END_EXCLUSIVE -
+                                   METADATA_PAGE_ADDRESS);
 }
 
 int FLASH_ProgramMetadataHalfWord(uint32_t address, uint16_t data)
@@ -325,7 +334,11 @@ int FLASH_EraseSecurityPage(void)
     FLASH->CR &= ~FLASH_CR_PER;
     FLASH_Lock();
 
-    return (result == 0) ? 0 : -3;
+    if (result != 0)
+        return -3;
+    return FLASH_VerifyErasedRange(SECURITY_PAGE_ADDRESS,
+                                   SECURITY_PAGE_END_EXCLUSIVE -
+                                   SECURITY_PAGE_ADDRESS);
 }
 
 int FLASH_ProgramSecurityHalfWord(uint32_t address, uint16_t data)

@@ -2,6 +2,7 @@
 #include "flash.h"
 #include "memory_map.h"
 #include "security.h"
+#include "crc32.h"
 
 #include <stddef.h>
 #include <string.h>
@@ -14,22 +15,10 @@
 static MetadataRecord current_record;
 static uint32_t current_slot;
 
-static uint32_t CRC32_Local(const uint8_t *data, uint32_t length)
-{
-    uint32_t crc = 0xFFFFFFFFU;
-    for (uint32_t i = 0U; i < length; i++)
-    {
-        crc ^= data[i];
-        for (uint8_t bit = 0U; bit < 8U; bit++)
-            crc = (crc & 1U) ? ((crc >> 1U) ^ 0xEDB88320U) : (crc >> 1U);
-    }
-    return crc ^ 0xFFFFFFFFU;
-}
-
 static uint32_t RecordCRC(const MetadataRecord *record)
 {
-    return CRC32_Local((const uint8_t *)record,
-                       (uint32_t)offsetof(MetadataRecord, record_crc32));
+    return CRC32_Calculate((const uint8_t *)record,
+                           (uint32_t)offsetof(MetadataRecord, record_crc32));
 }
 
 static int RecordValid(const MetadataRecord *record)
@@ -159,17 +148,22 @@ int Metadata_Begin(uint32_t firmware_version, uint32_t image_size, uint32_t imag
 
 int Metadata_Checkpoint(uint32_t next_sequence, uint32_t written_bytes)
 {
+    MetadataRecord next_record;
     uint32_t next_slot;
 
     if (!Metadata_IsActive())
         return -1;
 
-    current_record.next_sequence = next_sequence;
-    current_record.written_bytes = written_bytes;
-    current_record.record_crc32 = RecordCRC(&current_record);
+    next_record = current_record;
+    next_record.next_sequence = next_sequence;
+    next_record.written_bytes = written_bytes;
+    next_record.record_crc32 = RecordCRC(&next_record);
 
-    if ((next_sequence % CHECKPOINT_INTERVAL) != 0U && written_bytes < current_record.image_size)
+    if ((next_sequence % CHECKPOINT_INTERVAL) != 0U && written_bytes < next_record.image_size)
+    {
+        current_record = next_record;
         return 0;
+    }
 
     next_slot = current_slot + 1U;
 
@@ -178,11 +172,14 @@ int Metadata_Checkpoint(uint32_t next_sequence, uint32_t written_bytes)
         return 0;
 
     FLASH_Unlock();
-    int result = WriteRecord(next_slot, &current_record);
+    int result = WriteRecord(next_slot, &next_record);
     FLASH_Lock();
 
     if (result == 0)
+    {
+        current_record = next_record;
         current_slot = next_slot;
+    }
 
     return result;
 }

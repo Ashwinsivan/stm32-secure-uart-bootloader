@@ -2,6 +2,8 @@
 #include "auth.h"
 #include "memory_map.h"
 #include "metadata.h"
+#include "crc32.h"
+#include "secure_mem.h"
 #include "sha256.h"
 #include "stm32f1xx.h"
 
@@ -29,18 +31,25 @@ static int ConstantTimeEqual(const uint8_t *left,
 
 uint32_t Image_CRC32(uint32_t address, uint32_t length)
 {
-    uint32_t crc = 0xFFFFFFFFU;
+    uint32_t crc = CRC32_Init();
+    uint8_t buffer[64];
 
-    for (uint32_t i = 0U; i < length; i++)
+    for (uint32_t offset = 0U; offset < length; )
     {
-        crc ^= *(__IO uint8_t *)(address + i);
+        uint32_t count = length - offset;
 
-        for (uint8_t bit = 0U; bit < 8U; bit++)
-            crc = (crc & 1U) ?
-                  ((crc >> 1U) ^ 0xEDB88320U) : (crc >> 1U);
+        if (count > sizeof(buffer))
+            count = sizeof(buffer);
+
+        for (uint32_t i = 0U; i < count; i++)
+            buffer[i] = *(__IO uint8_t *)(address + offset + i);
+
+        crc = CRC32_Update(crc, buffer, count);
+        offset += count;
     }
 
-    return crc ^ 0xFFFFFFFFU;
+    SecureZero(buffer, sizeof(buffer));
+    return CRC32_Final(crc);
 }
 
 int Image_ComputeMAC(uint32_t version, uint32_t size, uint8_t mac[32])
@@ -79,9 +88,9 @@ int Image_ComputeMAC(uint32_t version, uint32_t size, uint8_t mac[32])
     }
 
     HMAC_SHA256_Final(&context, mac);
-    memset(&context, 0, sizeof(context));
-    memset(header, 0, sizeof(header));
-    memset(buffer, 0, sizeof(buffer));
+    SecureZero(&context, sizeof(context));
+    SecureZero(header, sizeof(header));
+    SecureZero(buffer, sizeof(buffer));
     return 0;
 }
 
@@ -101,7 +110,7 @@ int Image_VerifyMAC(const uint8_t expected_mac[32])
 
     result = ConstantTimeEqual(calculated_mac, expected_mac, sizeof(calculated_mac))
                  ? 0 : -1;
-    memset(calculated_mac, 0, sizeof(calculated_mac));
+    SecureZero(calculated_mac, sizeof(calculated_mac));
     return result;
 }
 
