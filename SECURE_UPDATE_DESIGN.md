@@ -1,87 +1,49 @@
-# Secure and Resumable Update Design
+# Secure update design v2.0
 
-## Objective
+## Memory ownership
 
-Extend the working UART bootloader with version control, resumable transfers, and authenticated update authorization without breaking the current STM32F103C8T6 memory layout.
+The 64 KiB device is divided into a 16 KiB bootloader, a 46 KiB application, a 1 KiB security log and a 1 KiB update-metadata page. All Flash operations are checked against these regions. Application writes are restricted to `0x08004000` through `0x0800F7FF`; security and metadata operations use only their own pages.
 
-## Memory constraints
+## Packet and authentication flow
 
-The device has 64 KiB of internal Flash:
-
-```text
-0x08000000 - 0x08003FFF  Bootloader, 16 KiB
-0x08004000 - 0x0800FBFF  Application image, up to 47 KiB
-0x0800FC00 - 0x0800FFFF  Update metadata, 1 KiB
-```
-
-The metadata page is reserved for update state. A/B application slots are intentionally not used because two complete application images do not fit in the remaining Flash.
-
-## Metadata record
-
-The metadata page will contain an atomic record with:
+Packets retain the v1 framing:
 
 ```text
-magic              32 bits
-format_version     16 bits
-record_state       16 bits
-firmware_version   32 bits
-image_size         32 bits
-image_crc32        32 bits
-last_sequence      32 bits
-image_hash         32 bytes, reserved for SHA-256
-record_crc32       32 bits
+0xAA | command | payload_length:u16_le | payload | CRC32:u32_le
 ```
 
-Records are written in two alternating locations so an interrupted metadata update does not leave a partially valid record. The bootloader treats only a record with valid magic, state, and CRC as authoritative.
+CRC32 covers command, length and payload. The host first requests a challenge. The bootloader derives `auth_key` and `image_key` from the provisioned master key, creates a nonce containing the device UID, ID code, persisted boot counter, request counter and timebase, and accepts one matching HMAC response. Sessions expire after 120 seconds of inactivity.
 
-## Update state machine
+The image MAC is:
 
 ```text
-VALID application
-        |
-        | BEGIN_UPDATE accepted
-        v
-RECEIVING image  -- packet retry/resume --> RECEIVING image
-        |
-        | END_UPDATE + size/CRC/hash verified
-        v
-VALID application
+HMAC-SHA256(image_key,
+            "IMG1" | version:u32_le | size:u32_le | image_bytes)
 ```
 
-If power is removed during `RECEIVING`, the bootloader remains in recovery mode and does not jump to a partially written image.
+`END_UPDATE` carries the 32-byte MAC. The bootloader checks authentication, payload length, active state, written size, image CRC and image MAC in that order. Only then does it raise the version floor, commit a `VALID` record and revoke the session.
 
-## Protocol additions
+## Metadata records
 
-The existing SOF, length, payload, and CRC32 framing remains unchanged. The implemented secure update commands are:
+The metadata page contains eight 128-byte `UBL2` records. Slot 0 records `BEGIN_UPDATE`; slots 1–6 record checkpoints every 256 packets; slot 7 is reserved for the commit. A checkpoint is skipped when no checkpoint slot remains. The newest valid record wins at startup, while new records are appended after the last non-blank slot, including a torn slot. A torn write is therefore never reused.
 
-| Command | Purpose |
-|---|---|
-| `GET_APP_INFO` | Read installed version, size, and image status |
-| `BEGIN_UPDATE` | Declare version, size, and image CRC |
-| `WRITE_DATA_V2` | Write a sequence-numbered data chunk |
-| `GET_PROGRESS` | Report the last accepted sequence and address |
-| `END_UPDATE` | Verify and commit the image |
-| `AUTH_CHALLENGE` | Start update authorization |
-| `AUTH_RESPONSE` | Prove knowledge of the update secret |
+The commit record stores the image MAC. At boot, a `VALID` record is accepted only after the image size, CRC32 and MAC are recomputed. v1 metadata is ignored because its magic and format do not match `UBL2` version 2.
 
-Every secure write packet contains a sequence number. Repeating an already accepted sequence is treated as an idempotent retry; an unexpected future sequence is rejected. The host uploader resumes from the progress reported by `GET_PROGRESS`.
+## Security log
 
-Progress checkpoints are written every 128 accepted packets. With the 16 records in the reserved metadata page, this covers the complete 47 KiB application region while bounding the amount of data retransmitted after an interruption.
+The security page stores 64 append-only `SEC1` records containing a boot counter, minimum accepted version and CRC. Startup takes the maximum valid counter and floor. When all slots are consumed, the page is erased and the latest values are rewritten. A power loss during this compaction can lose the most recent persisted counter and floor; the design documents this limitation explicitly.
 
-## Security stages
+The floor is monotonic in normal operation: `Security_RaiseFloor()` rejects lower values, and `BEGIN_UPDATE` rejects versions at or below the floor. `ERASE_APP`, interrupted updates and metadata checkpoints never erase or write the security page.
 
-1. Version and image CRC validation are implemented.
-2. Challenge-response authorization using HMAC-SHA256 is implemented.
-3. SHA-256 is used internally by HMAC.
-4. Whole-image CRC verification is required before metadata commit and boot.
-5. Anti-rollback policy is implemented: a committed version must be strictly increased.
+Nonce uniqueness is based on the device UID, the persisted boot counter and the per-boot request counter. If power is lost during security-page compaction, the most recent counter record can be lost; the implementation therefore documents that event as an exception to the normal uniqueness guarantee.
 
-The embedded HMAC key is a development key for this learning project. A production device must provision a device-specific secret or use signed images with a protected public key; source-code constants are not a production root of trust.
+## Handoff and key cleanup
 
-## Recovery policy
+The bootloader clears SysTick, USART state, NVIC enable and pending registers, moves `SCB->VTOR` to the application vector table and calls `Auth_Wipe()` before entering the application. The default configuration rejects unsigned applications. Enabling `BL_ALLOW_UNSIGNED_APP` is an explicit development-only choice.
 
-- Never erase the bootloader region.
-- Never jump when the application vector table is invalid.
-- Never mark an image valid before complete verification.
-- Keep the bootloader available after interrupted updates.
-- Reject versions lower than the installed version once anti-rollback is enabled.
+## Limitations
+
+- HMAC verification adds about 1 second to boot on the current implementation.
+- A torn commit in the reserved final metadata slot leaves the update active. If the security floor was already raised, retrying requires version+1.
+- The symmetric key is only protected from readout after RDP Level 1 is enabled. Returning RDP to Level 0 performs a destructive mass erase.
+- The current design has one application slot and does not provide atomic A/B image rollback.

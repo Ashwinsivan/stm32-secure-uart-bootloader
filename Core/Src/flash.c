@@ -1,24 +1,13 @@
 
 #include "stm32f1xx.h"
 #include "flash.h"
+#include "memory_map.h"
 
 #include <stdint.h>
 
 /*----------------------------------------------------------
  * FLASH MEMORY CONFIGURATION
  *----------------------------------------------------------*/
-
-#define FLASH_BASE_ADDRESS       0x08000000U
-#define FLASH_TOTAL_SIZE         (64U * 1024U)
-
-#define FLASH_END_ADDRESS        (FLASH_BASE_ADDRESS + FLASH_TOTAL_SIZE - 1U)
-
-#define BOOTLOADER_SIZE          (16U * 1024U)
-
-#define APPLICATION_START        (FLASH_BASE_ADDRESS + BOOTLOADER_SIZE)
-#define DEVICE_PAGE_SIZE         1024U
-#define METADATA_PAGE_ADDRESS    (FLASH_BASE_ADDRESS + 63U * DEVICE_PAGE_SIZE)
-#define APPLICATION_END          (METADATA_PAGE_ADDRESS - 1U)
 
 #define FLASH_TIMEOUT            1000000U
 
@@ -29,20 +18,20 @@
 
 static int FLASH_IsValidAddress(uint32_t address)
 {
-    return (address >= APPLICATION_START &&
-            address <= APPLICATION_END);
+    return (address >= APPLICATION_START_ADDRESS &&
+            address < APPLICATION_END_EXCLUSIVE);
 }
 
 
 static int FLASH_IsValidPage(uint32_t address)
 {
-    if (address < APPLICATION_START)
+    if (address < APPLICATION_START_ADDRESS)
         return 0;
 
-    if (address > (APPLICATION_END - DEVICE_PAGE_SIZE + 1U))
+    if (address > (APPLICATION_END_EXCLUSIVE - FLASH_PAGE_SIZE))
         return 0;
 
-    if (((address - FLASH_BASE_ADDRESS) % DEVICE_PAGE_SIZE) != 0U)
+    if (((address - FLASH_BASE_ADDRESS) % FLASH_PAGE_SIZE) != 0U)
         return 0;
 
     return 1;
@@ -164,7 +153,7 @@ int FLASH_ProgramHalfWord(uint32_t address, uint16_t data)
     if ((address & 1U) != 0U)
         return -1;
 
-    if (address > (APPLICATION_END - 1U))
+    if (address >= (APPLICATION_END_EXCLUSIVE - 1U))
         return -5;
 
     if (FLASH->CR & FLASH_CR_LOCK)
@@ -221,7 +210,7 @@ int FLASH_VerifyErasedPage(uint32_t page_address)
         return -1;
 
     for (offset = 0U;
-         offset < DEVICE_PAGE_SIZE;
+         offset < FLASH_PAGE_SIZE;
          offset += 2U)
     {
         value = *(__IO uint16_t *)(page_address + offset);
@@ -249,9 +238,9 @@ int FLASH_EraseApplication(void)
         return -1;
 
     /* Erase application pages only */
-    for (address = APPLICATION_START;
-         address <= (APPLICATION_END - DEVICE_PAGE_SIZE + 1U);
-         address += DEVICE_PAGE_SIZE)
+    for (address = APPLICATION_START_ADDRESS;
+         address < APPLICATION_END_EXCLUSIVE;
+         address += FLASH_PAGE_SIZE)
     {
         if (FLASH_ErasePage(address) != 0)
         {
@@ -294,7 +283,9 @@ int FLASH_ProgramMetadataHalfWord(uint32_t address, uint16_t data)
 {
     uint16_t current_value;
     int result;
-    if (address < METADATA_PAGE_ADDRESS || address > (FLASH_END_ADDRESS - 1U) || (address & 1U))
+    if (address < METADATA_PAGE_ADDRESS ||
+        address >= (METADATA_PAGE_END_EXCLUSIVE - 1U) ||
+        (address & 1U))
         return -1;
     if (FLASH->CR & FLASH_CR_LOCK || FLASH_WaitForOperationComplete() != 0)
         return -2;
@@ -308,5 +299,62 @@ int FLASH_ProgramMetadataHalfWord(uint32_t address, uint16_t data)
     FLASH->CR &= ~FLASH_CR_PG;
     if (result != 0 || *(__IO uint16_t *)address != data)
         return -4;
+    return 0;
+}
+
+int FLASH_EraseSecurityPage(void)
+{
+    int result;
+
+    FLASH_Unlock();
+
+    if (FLASH->CR & FLASH_CR_LOCK)
+        return -1;
+
+    if (FLASH_WaitForOperationComplete() != 0)
+    {
+        FLASH_Lock();
+        return -2;
+    }
+
+    FLASH_ClearStatusFlags();
+    FLASH->CR |= FLASH_CR_PER;
+    FLASH->AR = SECURITY_PAGE_ADDRESS;
+    FLASH->CR |= FLASH_CR_STRT;
+    result = FLASH_WaitForOperationComplete();
+    FLASH->CR &= ~FLASH_CR_PER;
+    FLASH_Lock();
+
+    return (result == 0) ? 0 : -3;
+}
+
+int FLASH_ProgramSecurityHalfWord(uint32_t address, uint16_t data)
+{
+    uint16_t current_value;
+    int result;
+
+    if (address < SECURITY_PAGE_ADDRESS ||
+        address >= (SECURITY_PAGE_END_EXCLUSIVE - 1U) ||
+        (address & 1U))
+        return -1;
+
+    if ((FLASH->CR & FLASH_CR_LOCK) ||
+        FLASH_WaitForOperationComplete() != 0)
+        return -2;
+
+    current_value = *(__IO uint16_t *)address;
+
+    if ((current_value & data) != data)
+        return -3;
+
+    FLASH_ClearStatusFlags();
+    FLASH->CR |= FLASH_CR_PG;
+    *(__IO uint16_t *)address = data;
+    result = FLASH_WaitForOperationComplete();
+    FLASH->CR &= ~FLASH_CR_PG;
+
+    if (result != 0 || *(__IO uint16_t *)address != data)
+        return -4;
+
     return 0;
 }

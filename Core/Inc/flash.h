@@ -4,8 +4,6 @@
 #include "stm32f1xx.h"
 #include "usart.h"
 #include "flash.h"
-#include "flash_test.h"
-
 #include <stdint.h>
 #include <stdint.h>
 
@@ -28,5 +26,8 @@ int FLASH_EraseApplication(void);
 /* Reserved metadata page at the top of the 64 KiB device. */
 int FLASH_EraseMetadataPage(void);
 int FLASH_ProgramMetadataHalfWord(uint32_t address, uint16_t data);
+
+int FLASH_EraseSecurityPage(void);
+int FLASH_ProgramSecurityHalfWord(uint32_t address, uint16_t data);
 
 #endif /* FLASH_H */

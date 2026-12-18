@@ -1,0 +1,6 @@
+#ifndef BOOTLOADER_CONFIG_H
+#define BOOTLOADER_CONFIG_H
+
+#define BL_ALLOW_UNSIGNED_APP 0U
+
+#endif

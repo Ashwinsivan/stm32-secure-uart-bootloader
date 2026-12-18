@@ -1,85 +1,66 @@
-"""Negative test for the authenticated update path."""
+"""Run the authenticated v2 bootloader smoke tests."""
 
-import struct
+import argparse
 import sys
 import time
 
 import serial
 
-PORT = "COM7"
-BAUDRATE = 115200
-SOF = 0xAA
-CMD_AUTH_CHALLENGE = 0x0C
-CMD_AUTH_RESPONSE = 0x0D
-CMD_BEGIN_UPDATE = 0x08
-NACK_AUTH = 0x05
+from auth_key_local import UPDATE_KEY
+from blproto import (
+    CMD_AUTH_CHALLENGE,
+    CMD_AUTH_RESPONSE,
+    NACK_AUTH,
+    Protocol,
+    auth_response,
+    derive_keys,
+    request,
+)
 
 
-def crc32_stm32(data):
-    crc = 0xFFFFFFFF
-    for byte in data:
-        crc ^= byte
-        for _ in range(8):
-            crc = (crc >> 1) ^ 0xEDB88320 if crc & 1 else crc >> 1
-    return crc ^ 0xFFFFFFFF
+def parse_args():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", required=True)
+    parser.add_argument("--no-prompt", action="store_true")
+    return parser.parse_args()
 
 
-def packet(command, payload=b""):
-    body = bytes([command]) + struct.pack("<H", len(payload)) + payload
-    return bytes([SOF]) + body + struct.pack("<I", crc32_stm32(body))
-
-
-def read_exact(ser, count, deadline):
-    data = bytearray()
-    while len(data) < count and time.monotonic() < deadline:
-        data.extend(ser.read(count - len(data)))
-    if len(data) != count:
-        raise TimeoutError("response timeout")
-    return bytes(data)
-
-
-def response(ser, expected_command):
-    deadline = time.monotonic() + 3.0
-    while time.monotonic() < deadline:
-        if read_exact(ser, 1, deadline)[0] != SOF:
-            continue
-        command = read_exact(ser, 1, deadline)[0]
-        length = struct.unpack("<H", read_exact(ser, 2, deadline))[0]
-        payload = read_exact(ser, length, deadline)
-        received = struct.unpack("<I", read_exact(ser, 4, deadline))[0]
-        body = bytes([command]) + struct.pack("<H", length) + payload
-        if command == expected_command and received == crc32_stm32(body):
-            return payload
-    raise TimeoutError("no matching response")
+def expect_auth_rejection(protocol, payload):
+    try:
+        request(protocol, CMD_AUTH_RESPONSE, payload)
+    except Exception as error:
+        if getattr(error, "status", None) == NACK_AUTH:
+            return
+        raise
+    raise RuntimeError("authentication response was accepted")
 
 
 def main():
-    with serial.Serial(PORT, BAUDRATE, timeout=0.1, write_timeout=2) as ser:
-        ser.reset_input_buffer()
-        input("COM7 is ready. Press RESET now, then press Enter here: ")
+    args = parse_args()
+    auth_key, _ = derive_keys(UPDATE_KEY)
+
+    with serial.Serial(args.port, 115200, 8, serial.PARITY_NONE, 1,
+                       timeout=0.1, write_timeout=2) as ser:
+        protocol = Protocol(ser)
+        if not args.no_prompt:
+            input(f"{args.port} is ready. Press RESET now, then press Enter here: ")
+        else:
+            time.sleep(0.3)
         ser.reset_input_buffer()
 
-        ser.write(packet(CMD_AUTH_CHALLENGE))
-        ser.flush()
-        challenge = response(ser, CMD_AUTH_CHALLENGE | 0x80)
-        if len(challenge) != 17 or challenge[0] != 0:
-            raise RuntimeError("invalid challenge response")
-        print("Challenge: PASS")
-
-        ser.write(packet(CMD_AUTH_RESPONSE, bytes(32)))
-        ser.flush()
-        auth_result = response(ser, CMD_AUTH_RESPONSE | 0x80)
-        if auth_result != bytes([NACK_AUTH]):
-            raise RuntimeError(f"wrong-key response was {auth_result.hex()}")
+        challenge = request(protocol, CMD_AUTH_CHALLENGE)
+        if len(challenge) != 17:
+            raise RuntimeError("invalid authentication challenge")
+        expect_auth_rejection(protocol, bytes(32))
         print("Wrong key rejected: PASS")
 
-        begin = struct.pack("<III", 999, 4604, 0)
-        ser.write(packet(CMD_BEGIN_UPDATE, begin))
-        ser.flush()
-        begin_result = response(ser, CMD_BEGIN_UPDATE | 0x80)
-        if begin_result != bytes([NACK_AUTH]):
-            raise RuntimeError(f"unauthenticated update was {begin_result.hex()}")
-        print("Unauthenticated update rejected: PASS")
+        challenge = request(protocol, CMD_AUTH_CHALLENGE)
+        response = auth_response(auth_key, challenge[1:])
+        request(protocol, CMD_AUTH_RESPONSE, response)
+        print("Challenge: PASS")
+
+        expect_auth_rejection(protocol, response)
+        print("Replayed response rejected: PASS")
 
     print("Secure negative-path tests passed; application Flash was not modified.")
 

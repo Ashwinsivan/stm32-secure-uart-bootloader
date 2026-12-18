@@ -4,6 +4,10 @@
 #include "flash.h"
 #include "metadata.h"
 #include "auth.h"
+#include "memory_map.h"
+#include "security.h"
+#include "image.h"
+#include "bootloader_config.h"
 
 #include <stdint.h>
 
@@ -19,10 +23,9 @@
 #define AUTO_JUMP_TIMEOUT_MS        5000U
 
 #define TEXT_COMMAND_MAX_LENGTH     32U
-static uint8_t Process_Write_Data(uint8_t *payload, uint16_t length);
+static uint8_t Program_ApplicationData(uint8_t *payload, uint16_t length);
 static uint8_t Application_IsValid(void);
 static void Jump_To_Application(void);
-static uint32_t CRC32_Flash(uint32_t address, uint32_t length);
 static uint8_t Process_Write_Data_V2(uint8_t *payload, uint16_t length);
 static void Send_App_Info(uint8_t command);
 static void Send_Auth_Challenge(uint8_t command);
@@ -51,6 +54,7 @@ static void Send_Auth_Challenge(uint8_t command);
 #define NACK_CRC                    0x03U
 #define NACK_FLASH                  0x04U
 #define NACK_AUTH                   0x05U
+#define NACK_MAC                    0x06U
 
 
 
@@ -137,60 +141,46 @@ void Send_Packet(uint8_t command,
 
 static uint8_t Application_IsValid(void)
 {
-    uint32_t stack_pointer = *(volatile uint32_t *)0x08004000U;
-    uint32_t reset_handler = *(volatile uint32_t *)0x08004004U;
+    uint32_t stack_pointer = *(volatile uint32_t *)APPLICATION_START_ADDRESS;
+    uint32_t reset_handler =
+        *(volatile uint32_t *)(APPLICATION_START_ADDRESS + 4U);
 
     if (Metadata_IsActive())
         return 0U;
 
-    if ((stack_pointer < 0x20000000U) ||
-        (stack_pointer > 0x20005000U))
+    if ((stack_pointer < SRAM_BASE_ADDRESS) ||
+        (stack_pointer > SRAM_END_EXCLUSIVE))
     {
         return 0U;
     }
 
-    if ((reset_handler < 0x08004001U) ||
-        (reset_handler >= 0x0800FC00U) ||
+    if ((reset_handler < (APPLICATION_START_ADDRESS + 1U)) ||
+        (reset_handler >= APPLICATION_END_EXCLUSIVE) ||
         ((reset_handler & 1U) == 0U))
     {
         return 0U;
     }
 
     if (Metadata_IsValid())
-    {
-        if (Metadata_ImageSize() == 0U ||
-            Metadata_ImageSize() > (0x0800FC00U - 0x08004000U) ||
-            CRC32_Flash(0x08004000U, Metadata_ImageSize()) != Metadata_ImageCRC32())
-            return 0U;
-    }
+        return Image_VerifyCommitted() == 0;
 
-    return 1U;
-}
-
-static uint32_t CRC32_Flash(uint32_t address, uint32_t length)
-{
-    uint32_t crc = 0xFFFFFFFFU;
-    for (uint32_t i = 0U; i < length; i++)
-    {
-        crc ^= *(__IO uint8_t *)(address + i);
-        for (uint8_t bit = 0U; bit < 8U; bit++)
-            crc = (crc & 1U) ? ((crc >> 1U) ^ 0xEDB88320U) : (crc >> 1U);
-    }
-    return crc ^ 0xFFFFFFFFU;
+    return BL_ALLOW_UNSIGNED_APP != 0U;
 }
 
 static void Jump_To_Application(void)
 {
     uint32_t application_stack_pointer =
-        *(volatile uint32_t *)0x08004000U;
+        *(volatile uint32_t *)APPLICATION_START_ADDRESS;
     uint32_t application_reset_handler =
-        *(volatile uint32_t *)0x08004004U;
+        *(volatile uint32_t *)(APPLICATION_START_ADDRESS + 4U);
 
     typedef void (*ApplicationEntry)(void);
     ApplicationEntry application_entry =
         (ApplicationEntry)application_reset_handler;
 
     __disable_irq();
+
+    Auth_Wipe();
 
     SysTick->CTRL = 0U;
     SysTick->LOAD = 0U;
@@ -200,7 +190,13 @@ static void Jump_To_Application(void)
     USART1->CR2 = 0U;
     USART1->CR3 = 0U;
 
-    SCB->VTOR = 0x08004000U;
+    for (uint32_t i = 0U; i < 8U; i++)
+    {
+        NVIC->ICER[i] = 0xFFFFFFFFU;
+        NVIC->ICPR[i] = 0xFFFFFFFFU;
+    }
+
+    SCB->VTOR = APPLICATION_START_ADDRESS;
     __set_MSP(application_stack_pointer);
 
     /* The bootloader disabled IRQs before the handoff.  Re-enable them so
@@ -231,7 +227,7 @@ void Process_Command(uint8_t command)
         case CMD_GET_VERSION:
 
             response[0] = ACK;
-            response[1] = '1';
+            response[1] = '2';
             response[2] = '.';
             response[3] = '0';
 
@@ -333,7 +329,7 @@ void Process_Command(uint8_t command)
 
 static void Send_App_Info(uint8_t command)
 {
-    uint8_t response[25];
+    uint8_t response[29];
     uint32_t state = Metadata_IsValid() ? METADATA_STATE_VALID :
                      (Metadata_IsActive() ? METADATA_STATE_ACTIVE : METADATA_STATE_EMPTY);
     uint32_t version = Metadata_FirmwareVersion();
@@ -366,6 +362,10 @@ static void Send_App_Info(uint8_t command)
     response[22] = (uint8_t)(Metadata_WrittenBytes() >> 8U);
     response[23] = (uint8_t)(Metadata_WrittenBytes() >> 16U);
     response[24] = (uint8_t)(Metadata_WrittenBytes() >> 24U);
+    response[25] = (uint8_t)Security_GetFloor();
+    response[26] = (uint8_t)(Security_GetFloor() >> 8U);
+    response[27] = (uint8_t)(Security_GetFloor() >> 16U);
+    response[28] = (uint8_t)(Security_GetFloor() >> 24U);
     Send_Packet(command | 0x80U, response, sizeof(response));
 }
 
@@ -533,7 +533,7 @@ static void Process_Text_Command(uint8_t first_character)
 
     if (TextCommand_Compare(command, "GET_VERSION"))
     {
-        USART1_SendString("Bootloader Version: 1.0\r\n");
+        USART1_SendString("Bootloader Version: 2.0\r\n");
     }
 
 
@@ -567,28 +567,6 @@ static void Process_Text_Command(uint8_t first_character)
     }
 
 
-    /* ERASE APPLICATION */
-
-    else if (TextCommand_Compare(command, "ERASE_APP"))
-    {
-        if (!Auth_IsAuthenticated())
-        {
-            USART1_SendString(
-                "ERROR: Authentication required\r\n");
-        }
-        else if (FLASH_EraseApplication() == 0 && FLASH_EraseMetadataPage() == 0)
-        {
-            USART1_SendString(
-                "APPLICATION ERASE SUCCESS\r\n");
-        }
-        else
-        {
-            USART1_SendString(
-                "APPLICATION ERASE FAILED\r\n");
-        }
-    }
-
-
     /* HELP */
 
     else if (TextCommand_Compare(command, "HELP"))
@@ -597,7 +575,6 @@ static void Process_Text_Command(uint8_t first_character)
         USART1_SendString("GET_VERSION\r\n");
         USART1_SendString("GET_DEVICE_ID\r\n");
         USART1_SendString("GET_FLASH_SIZE\r\n");
-        USART1_SendString("ERASE_APP\r\n");
         USART1_SendString("HELP\r\n");
     }
 
@@ -644,7 +621,7 @@ void Bootloader_Receive(void)
     uint8_t payload[MAX_PAYLOAD];
     uint8_t crc_bytes[4];
 
-    uint8_t response[1];
+    uint8_t response[2];
 
     uint16_t payload_length;
 
@@ -812,14 +789,11 @@ void Bootloader_Receive(void)
         }
 
 
-        /* Handle the legacy firmware data write command. */
+        /* Reject the legacy write command without touching application Flash. */
         if (command == CMD_WRITE_DATA)
         {
-            response[0] = Auth_IsAuthenticated() ?
-                          Process_Write_Data(payload, payload_length) : NACK_AUTH;
-
+            response[0] = NACK_COMMAND;
             Send_Packet(command | 0x80U, response, 1U);
-
             goto NEXT_PACKET;
         }
 
@@ -838,9 +812,14 @@ void Bootloader_Receive(void)
                                 ((uint32_t)payload[6] << 16U) | ((uint32_t)payload[7] << 24U);
                 uint32_t crc = (uint32_t)payload[8] | ((uint32_t)payload[9] << 8U) |
                                ((uint32_t)payload[10] << 16U) | ((uint32_t)payload[11] << 24U);
-                if (size == 0U || size > (0x0800FC00U - 0x08004000U))
+                if (size == 0U || size > APPLICATION_SIZE)
                 {
                     response[0] = NACK_LENGTH;
+                }
+                else if (version <= Security_GetFloor())
+                {
+                    response[0] = NACK_FLASH;
+                    response[1] = 0x02U;
                 }
                 else
                 {
@@ -867,11 +846,25 @@ void Bootloader_Receive(void)
         {
             if (!Auth_IsAuthenticated())
                 response[0] = NACK_AUTH;
-            else if (payload_length != 0U || Metadata_WrittenBytes() != Metadata_ImageSize() ||
-                CRC32_Flash(0x08004000U, Metadata_ImageSize()) != Metadata_ImageCRC32())
+            else if (payload_length != METADATA_IMAGE_MAC_SIZE)
+                response[0] = NACK_LENGTH;
+            else if (!Metadata_IsActive() ||
+                     Metadata_WrittenBytes() != Metadata_ImageSize())
+                response[0] = NACK_FLASH;
+            else if (Image_CRC32(APPLICATION_START_ADDRESS,
+                                 Metadata_ImageSize()) != Metadata_ImageCRC32())
+                response[0] = NACK_FLASH;
+            else if (Image_VerifyMAC(payload) != 0)
+                response[0] = NACK_MAC;
+            else if (Security_RaiseFloor(Metadata_FirmwareVersion()) != 0)
+                response[0] = NACK_FLASH;
+            else if (Metadata_Commit(payload) != 0)
                 response[0] = NACK_FLASH;
             else
-                response[0] = (Metadata_Commit() == 0) ? ACK : NACK_FLASH;
+            {
+                Auth_Wipe();
+                response[0] = ACK;
+            }
             Send_Packet(command | 0x80U, response, 1U);
             goto NEXT_PACKET;
         }
@@ -919,8 +912,8 @@ void Bootloader_Receive(void)
  * [4..N] = Firmware data
  *----------------------------------------------------------*/
 
-static uint8_t Process_Write_Data(uint8_t *payload,
-                                 uint16_t length)
+static uint8_t Program_ApplicationData(uint8_t *payload,
+                                       uint16_t length)
 {
     uint32_t address;
     uint16_t data_length;
@@ -950,13 +943,13 @@ static uint8_t Process_Write_Data(uint8_t *payload,
 
     /*
      * Keep writes inside the currently configured
-     * application region: 0x08004000 to 0x0800FBFF.
+     * application region defined in memory_map.h.
      *
      * Check using subtraction to avoid address overflow.
      */
-    if ((address < 0x08004000U) ||
-        (address >= 0x0800FC00U) ||
-        (data_length > (0x0800FC00U - address)))
+    if ((address < APPLICATION_START_ADDRESS) ||
+        (address >= APPLICATION_END_EXCLUSIVE) ||
+        (data_length > (APPLICATION_END_EXCLUSIVE - address)))
     {
         return NACK_FLASH;
     }
@@ -1014,9 +1007,9 @@ static uint8_t Process_Write_Data_V2(uint8_t *payload, uint16_t length)
         return ACK;
 
     if (sequence != Metadata_NextSequence() ||
-        address != (0x08004000U + Metadata_WrittenBytes()) ||
+        address != (APPLICATION_START_ADDRESS + Metadata_WrittenBytes()) ||
         data_length > 26U ||
-        data_length > (0x0800FC00U - address))
+        data_length > (APPLICATION_END_EXCLUSIVE - address))
         return NACK_LENGTH;
 
     /* Reuse the legacy flash writer, removing the V2 sequence field first. */
@@ -1025,8 +1018,8 @@ static uint8_t Process_Write_Data_V2(uint8_t *payload, uint16_t length)
     for (uint16_t i = 0U; i < data_length; i++)
         legacy_payload[4U + i] = payload[6U + i];
 
-    uint8_t result = Process_Write_Data(legacy_payload,
-                                        (uint16_t)(data_length + 4U));
+    uint8_t result = Program_ApplicationData(legacy_payload,
+                                              (uint16_t)(data_length + 4U));
     if (result != ACK)
         return result;
 
@@ -1047,6 +1040,7 @@ int main(void)
     Timebase_Init();
 
     USART1_Init();
+    Security_Init();
     Metadata_Init();
     Auth_Init();
 

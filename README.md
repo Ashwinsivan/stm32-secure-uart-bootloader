@@ -1,34 +1,30 @@
-# Secure UART Bootloader for STM32F103C8T6
+# Secure UART bootloader for STM32F103C8T6
 
-A custom UART bootloader for the STM32F103C8T6 Blue Pill. Firmware updates are transferred over USART1 using a framed binary protocol with CRC32, HMAC-SHA256 authentication, version metadata, resumable writes, anti-rollback protection, and a validated application handoff.
+This repository contains a custom USART1 bootloader and a separate demonstration application for the STM32F103C8T6 Blue Pill. The bootloader accepts authenticated, versioned and resumable application updates through a CP2102 USB-UART bridge.
 
-## Repository layout
+## Features
 
-```text
-.
-├── Core/                 # Bootloader source and headers
-├── Drivers/              # STM32 HAL and CMSIS sources
-├── Tools/                # Host uploaders and protocol tests
-├── Application/          # Separate LED demonstration firmware project
-├── docs/                 # Test report and sanitized hardware evidence
-│   ├── TEST_RESULTS_2026-11-21.md
-│   └── evidence/
-├── STM32F103C8TX_FLASH.ld
-├── SECURE_UPDATE_DESIGN.md
-└── SECURE_TEST_PROCEDURE.md
-```
+- Binary packets with `0xAA` SOF and reflected CRC32.
+- HMAC-SHA256 challenge-response authentication.
+- Image MAC over `IMG1 | version | size | image`.
+- Append-only update metadata with torn-record recovery.
+- Persistent boot counter and anti-rollback version floor.
+- Resume after an interrupted transfer.
+- Application CRC and MAC verification at commit and boot.
+- Safe vector-table validation and application handoff.
 
 ## Memory map
 
-| Region | Address | Size |
-|---|---:|---:|
-| Custom bootloader | `0x08000000–0x08003FFF` | 16 KiB |
-| Application image | `0x08004000–0x0800FBFF` | 47 KiB |
-| Update metadata | `0x0800FC00–0x0800FFFF` | 1 KiB |
+| Region | Start | End (exclusive) | Size |
+|---|---:|---:|---:|
+| Bootloader | `0x08000000` | `0x08004000` | 16 KiB |
+| Application | `0x08004000` | `0x0800F800` | 46 KiB |
+| Security log | `0x0800F800` | `0x0800FC00` | 1 KiB |
+| Update metadata | `0x0800FC00` | `0x08010000` | 1 KiB |
 
-The bootloader project is linked at `0x08000000`. The application project is linked at `0x08004000`. The metadata page is reserved by the bootloader and must not be used by the application.
+The bootloader never erases or programs its own 16 KiB region. The application linker script is limited to 46 KiB and relocates its vector table to `0x08004000`.
 
-## Hardware
+## Hardware and UART
 
 | CP2102 | Blue Pill |
 |---|---|
@@ -36,62 +32,56 @@ The bootloader project is linked at `0x08000000`. The application project is lin
 | RXD | PA9 / USART1_TX |
 | GND | GND |
 
-Custom bootloader UART settings: **115200 baud, 8 data bits, no parity, 1 stop bit, no flow control**.
+The custom protocol uses 115200 baud, 8 data bits, no parity, one stop bit and no flow control. `BOOT0=HIGH` selects the factory ROM bootloader for initial programming. `BOOT0=LOW` starts the custom bootloader.
 
-`BOOT0 = LOW` starts the custom bootloader. `BOOT0 = HIGH` selects the STM32 factory system-memory bootloader for initial programming or recovery.
+## Build
 
-## Update protocol
+The root Makefile uses `arm-none-eabi-gcc -Os`, includes the STM32 HAL sources, produces a binary, and rejects any bootloader image larger than 16 KiB:
 
-Packets use the following layout:
-
-```text
-SOF | COMMAND | LENGTH_L | LENGTH_H | PAYLOAD | CRC32_LSB ... CRC32_MSB
+```sh
+make
 ```
 
-- SOF: `0xAA`
-- Length: 16-bit little-endian payload length
-- CRC coverage: command, length, and payload; SOF is excluded
-- CRC: reflected polynomial `0xEDB88320`, initial value `0xFFFFFFFF`, final XOR `0xFFFFFFFF`
+The host tests use a simulated Flash with one-to-zero programming and power-loss injection:
 
-The secure update commands authenticate the host, erase and begin an update, write numbered chunks, report progress, verify the complete image CRC, commit metadata, and launch the application. Metadata states are `EMPTY`, `ACTIVE`, and `VALID`.
-
-## Build and program
-
-1. Open the bootloader project in STM32CubeIDE and build it.
-2. Program `Debug/STM32F103_USART_Bootloader.bin` at `0x08000000` using STM32CubeProgrammer with verification enabled and `BOOT0 = HIGH`.
-3. Set `BOOT0 = LOW`, reset the board, and confirm the UART banner in Tera Term.
-4. Build the application project under `Application/`.
-5. Close Tera Term and run the secure uploader:
-
-```powershell
-py Tools\secure_upload_firmware.py --version 1
+```sh
+make host-tests
 ```
 
-Use `--status-only` to inspect metadata without modifying application Flash.
+The local key files are intentionally ignored. Copy the example templates and use the same development key on the device and host. Never commit a real key.
 
-## Hardware verification completed
+## Update procedure
 
-- Bootloader banner after reset with `BOOT0 = LOW`
-- HMAC challenge-response authentication
-- Wrong-key and unauthenticated-update rejection
-- Application Flash erase and programming
-- CRC32 image verification
-- Application launch at `0x08004000`
-- LED blink application execution
-- Resumption after an interruption at a persisted checkpoint
-- Version 1 rejected after version 2 was committed
-- Persistence after power removal and reset
+1. Build the bootloader and application.
+2. With `BOOT0=HIGH`, connect STM32CubeProgrammer to the factory UART bootloader and program the bootloader at `0x08000000`.
+3. Set `BOOT0=LOW`, reset the board, and confirm the custom banner in a terminal.
+4. Install the host dependency with `python -m pip install -r Tools/requirements.txt`.
+5. Upload the application:
 
-Detailed procedures are in [`SECURE_TEST_PROCEDURE.md`](SECURE_TEST_PROCEDURE.md). The design rationale is in [`SECURE_UPDATE_DESIGN.md`](SECURE_UPDATE_DESIGN.md).
-The latest sanitized hardware evidence is in [`docs/TEST_RESULTS_2026-11-21.md`](docs/TEST_RESULTS_2026-11-21.md).
-
-## Security note
-
-The HMAC key is intentionally excluded from version control. For local hardware testing, copy both key templates to their local filenames, then place the same 32-byte key in:
-
-```text
-Core/Inc/auth_key_local.h
-Tools/auth_key_local.py
+```sh
+python Tools/secure_upload_firmware.py --port COM7 --version 1
 ```
 
-A production device should use device-specific key provisioning and protected key storage. Never commit a real device key.
+Use `--status-only` to inspect progress without modifying application Flash. A new version must be strictly above the persistent security floor.
+
+## RDP warning and key protection
+
+The development key is symmetric and is present in the bootloader image. It is not a production-grade root of trust while Flash can be read through a debugger or factory programming interface. After recovery and verification, STM32CubeProgrammer can enable Read Out Protection:
+
+1. Connect to the device with STM32CubeProgrammer.
+2. Open **Option Bytes**.
+3. Set **Read Out Protection** to **Level 1**.
+4. Apply the option-byte change and reset the device.
+
+Changing RDP back to Level 0 performs a mass erase on STM32F1 devices. Treat that operation as destructive: it erases the bootloader, application, metadata and security log.
+
+## Known limits
+
+- Power loss during security-page compaction resets the persisted counter and floor to the last record that was successfully rewritten.
+- Challenge nonce uniqueness depends on that persisted boot-counter write completing; a power cut during security-page compaction is the documented exception.
+- A torn commit in the last metadata slot leaves the update active; recovery requires a new update with version+1 because the security floor may already have advanced.
+- HMAC verification adds about 1 second to boot on the current implementation.
+- v1.0 metadata is ignored because only `UBL2` format version 2 records are accepted.
+- A symmetric key stored in internal Flash is only protected from readout after RDP Level 1 is enabled; RDP is not a substitute for device-specific provisioning.
+
+See [`SECURE_UPDATE_DESIGN.md`](SECURE_UPDATE_DESIGN.md) for the state machine and [`docs/THREAT_MODEL.md`](docs/THREAT_MODEL.md) for assumptions and limitations.

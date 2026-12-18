@@ -1,6 +1,14 @@
 #include "sha256.h"
 #include <string.h>
 
+static void SecureZero(void *address, uint32_t length)
+{
+    volatile uint8_t *bytes = (volatile uint8_t *)address;
+
+    while (length-- != 0U)
+        *bytes++ = 0U;
+}
+
 static const uint32_t k[64] = {
     0x428A2F98U,0x71374491U,0xB5C0FBCFU,0xE9B5DBA5U,0x3956C25BU,0x59F111F1U,0x923F82A4U,0xAB1C5ED5U,
     0xD807AA98U,0x12835B01U,0x243185BEU,0x550C7DC3U,0x72BE5D74U,0x80DEB1FEU,0x9BDC06A7U,0xC19BF174U,
@@ -56,13 +64,75 @@ void SHA256_Final(SHA256_Context *c, uint8_t digest[32])
     for(int i=7;i>=0;i--){length[i]=(uint8_t)bits;bits>>=8U;}
     uint32_t used=(uint32_t)((c->bit_count>>3U)&63U); SHA256_Update(c,pad,used<56U?56U-used:120U-used); SHA256_Update(c,length,8U);
     for(uint32_t i=0U;i<8U;i++) putbe(&digest[i*4U],c->state[i]);
+    SecureZero(c, sizeof(*c));
 }
 
-void HMAC_SHA256(const uint8_t *key, uint32_t key_length,const uint8_t *data,uint32_t data_length,uint8_t digest[32])
+void HMAC_SHA256_Init(HMAC_SHA256_Context *context,
+                      const uint8_t *key,
+                      uint32_t key_length)
 {
-    uint8_t k0[64]={0}, ipad[64], opad[64], inner[32]; SHA256_Context c;
-    if(key_length>64U){SHA256_Init(&c);SHA256_Update(&c,key,key_length);SHA256_Final(&c,k0);} else memcpy(k0,key,key_length);
-    for(uint32_t i=0;i<64U;i++){ipad[i]=k0[i]^0x36U;opad[i]=k0[i]^0x5CU;}
-    SHA256_Init(&c);SHA256_Update(&c,ipad,64U);SHA256_Update(&c,data,data_length);SHA256_Final(&c,inner);
-    SHA256_Init(&c);SHA256_Update(&c,opad,64U);SHA256_Update(&c,inner,32U);SHA256_Final(&c,digest);
+    uint8_t key_block[64] = {0U};
+    uint8_t inner_pad[64];
+    uint8_t outer_pad[64];
+    SHA256_Context key_context;
+
+    if (key_length > 64U)
+    {
+        SHA256_Init(&key_context);
+        SHA256_Update(&key_context, key, key_length);
+        SHA256_Final(&key_context, key_block);
+    }
+    else
+    {
+        memcpy(key_block, key, key_length);
+    }
+
+    for (uint32_t i = 0U; i < 64U; i++)
+    {
+        inner_pad[i] = (uint8_t)(key_block[i] ^ 0x36U);
+        outer_pad[i] = (uint8_t)(key_block[i] ^ 0x5CU);
+    }
+
+    SHA256_Init(&context->inner);
+    SHA256_Update(&context->inner, inner_pad, sizeof(inner_pad));
+    SHA256_Init(&context->outer);
+    SHA256_Update(&context->outer, outer_pad, sizeof(outer_pad));
+
+    SecureZero(&key_context, sizeof(key_context));
+    SecureZero(key_block, sizeof(key_block));
+    SecureZero(inner_pad, sizeof(inner_pad));
+    SecureZero(outer_pad, sizeof(outer_pad));
+}
+
+void HMAC_SHA256_Update(HMAC_SHA256_Context *context,
+                        const uint8_t *data,
+                        uint32_t data_length)
+{
+    SHA256_Update(&context->inner, data, data_length);
+}
+
+void HMAC_SHA256_Final(HMAC_SHA256_Context *context,
+                       uint8_t digest[32])
+{
+    uint8_t inner_digest[32];
+
+    SHA256_Final(&context->inner, inner_digest);
+    SHA256_Update(&context->outer, inner_digest, sizeof(inner_digest));
+    SHA256_Final(&context->outer, digest);
+    SecureZero(inner_digest, sizeof(inner_digest));
+    SecureZero(context, sizeof(*context));
+}
+
+void HMAC_SHA256(const uint8_t *key,
+                 uint32_t key_length,
+                 const uint8_t *data,
+                 uint32_t data_length,
+                 uint8_t digest[32])
+{
+    HMAC_SHA256_Context context;
+
+    HMAC_SHA256_Init(&context, key, key_length);
+    HMAC_SHA256_Update(&context, data, data_length);
+    HMAC_SHA256_Final(&context, digest);
+    SecureZero(&context, sizeof(context));
 }

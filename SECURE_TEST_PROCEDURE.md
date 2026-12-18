@@ -1,82 +1,81 @@
-# Secure Bootloader Hardware Test Procedure
+# Secure bootloader v2.0 test procedure
 
 ## Hardware setup
 
 - STM32F103C8T6 Blue Pill
-- CP2102 connected: TXD -> PA10, RXD -> PA9, GND -> GND
-- COM7, 115200 baud, 8 data bits, no parity, 1 stop bit
-- BOOT0 LOW for normal custom-bootloader operation
+- CP2102: TXD -> PA10, RXD -> PA9, GND -> GND
+- Custom UART: 115200 baud, 8 data bits, no parity, 1 stop bit
+- `BOOT0=LOW` for normal custom-bootloader operation
 
-Close Tera Term before running a Python test. Only one program may own COM7.
+Close Tera Term before running a Python tool because only one application can own the serial port.
 
-## 1. Install the secured bootloader
+## 1. Install the bootloader
 
-1. Set BOOT0 HIGH.
-2. Use STM32CubeProgrammer UART on COM7 at 115200.
-3. Program `Debug/STM32F103_USART_Bootloader.bin` at `0x08000000`.
-4. Enable verification.
-5. Set BOOT0 LOW and press RESET.
-6. Open Tera Term and confirm one startup banner.
+1. Set `BOOT0=HIGH` and keep PB2/BOOT1 LOW.
+2. Open STM32CubeProgrammer and select UART.
+3. Select the board's COM port, 115200 baud, even parity, 8 data bits, 1 stop bit and no flow control for the factory ROM protocol.
+4. Program `Debug/STM32F103_USART_Bootloader.bin` at `0x08000000` with verification enabled.
+5. Set `BOOT0=LOW`, reset the board and confirm the custom banner.
 
-## 2. Authentication negative test
+## 2. Secure protocol tests
 
-With BOOT0 LOW and the banner visible, close Tera Term and run:
+From the repository root, run:
 
 ```powershell
-py Tools\bootloader_secure_tests.py
+py Tools\bootloader_secure_tests.py --port COM7
 ```
 
-Expected results:
+Expected checks:
 
 ```text
-Challenge: PASS
 Wrong key rejected: PASS
-Unauthenticated update rejected: PASS
+Challenge: PASS
+Replayed response rejected: PASS
 Secure negative-path tests passed; application Flash was not modified.
 ```
 
-## 3. Authenticated firmware update
-
-Run the uploader with a version number:
+The non-destructive negative suite additionally checks bad CRC, rejection of legacy `WRITE_DATA`, unauthenticated protected commands, wrong-key rejection and response replay:
 
 ```powershell
-py Tools\secure_upload_firmware.py --version 1
+py Tools\bootloader_negative_tests.py --port COM7
 ```
 
-The uploader authenticates, erases the application region, writes the image,
-checks the complete image CRC, commits metadata, and launches the application.
-The PC13 LED should blink at the application's configured interval.
+## 3. Authenticated application update
+
+Build the application so its binary is available under `Application/Debug/`, then run:
+
+```powershell
+py Tools\secure_upload_firmware.py --port COM7 --version 1
+```
+
+The uploader authenticates, begins or resumes the update, sends the image MAC in `END_UPDATE`, verifies the image CRC and MAC, commits metadata and launches the application. `--status-only` reads progress without modifying application Flash.
 
 ## 4. Resume test
 
-Start a deliberately interrupted version 2 update:
+Start an interrupted version 2 update:
 
 ```powershell
-py Tools\secure_upload_firmware.py --version 2 --stop-after 16
+py Tools\secure_upload_firmware.py --port COM7 --version 2 --stop-after 16
 ```
 
-Reset the board, then run the same command without `--stop-after`:
+Run the same command again without `--stop-after`:
 
 ```powershell
-py Tools\secure_upload_firmware.py --version 2
+py Tools\secure_upload_firmware.py --port COM7 --version 2
 ```
 
-Expected result: the uploader reports a non-zero resume packet or byte offset,
-finishes the image, verifies CRC, commits it, and launches the application.
+Expected result: the uploader reports the persisted sequence and byte offset, completes the image, verifies CRC and MAC, commits it and launches the application.
 
 ## 5. Anti-rollback test
 
-After version 2 is committed, attempt version 1 again:
+After version 2 is committed, attempt version 1:
 
 ```powershell
-py Tools\secure_upload_firmware.py --version 1
+py Tools\secure_upload_firmware.py --port COM7 --version 1
 ```
 
-Expected result: the bootloader rejects the update and does not erase or modify
-the installed application.
+Expected result: the bootloader reports that the version must be above the security floor and does not erase or modify the installed application.
 
 ## Development-key limitation
 
-The HMAC key is intentionally embedded as a development key for this learning
-project. A production design must provision a device-specific secret or use
-signed images with a protected public key.
+The HMAC key is intentionally a development secret for this project. A production design needs device-specific provisioning or a signed-image scheme. RDP Level 1 protects the key from ordinary readout; changing RDP back to Level 0 performs a destructive mass erase.

@@ -3,6 +3,7 @@ Debug/
 Release/
 Application/Debug/
 Application/Release/
+build/
 
 # Eclipse workspace and local settings
 .metadata/
@@ -13,6 +14,8 @@ Application/.settings/
 Tools/__pycache__/
 *.pyc
 Tools/*.exe
+Tools/host_tests/host_tests
+Tools/host_tests/host_tests.exe
 Core/Inc/auth_key_local.h
 Tools/auth_key_local.py
 
